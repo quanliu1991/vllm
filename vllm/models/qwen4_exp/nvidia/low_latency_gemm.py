@@ -5,6 +5,7 @@
 Dispatch follows Kimi-K3 and uses the local `(N, K)` shape and token count.
 Plans contain measured CUDA graph capture sizes; other token counts use the
 standard linear implementation.
+SM89 plans are enabled only at TP=1.
 """
 
 import functools
@@ -13,6 +14,10 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.distributed.parallel_state import (
+    get_tensor_model_parallel_world_size,
+    model_parallel_is_initialized,
+)
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
     row_stride_ok,
@@ -965,6 +970,8 @@ QWEN4_EXP_SM80_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
 
 # Ada (RTX 4090 / SM89) plans for Qwen4-35B-A3B TP=1. Shared-expert GEMMs
 # overlap routed MoE on the aux stream and are omitted based on E2E ablation.
+# These plans are dispatched only at TP=1. At TP=2, local out_proj is
+# (2048, 2048) and would otherwise reuse the TP=1 mtp.fc configs.
 QWEN4_EXP_SM89_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
     # linear_attn.in_proj_ba.
     (64, 2048): {
@@ -1053,6 +1060,20 @@ QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
 }
 
 
+def _qwen4_exp_gemm_plans() -> dict[tuple[int, int], dict[int, SkinnyGemmConfig]]:
+    capability = current_platform.get_device_capability()
+    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(capability, {})
+    # SM89 tables were measured for TP=1. Keep unit tests on the TP=1 path
+    # when the tensor-parallel group is not initialized.
+    if (
+        capability == (8, 9)
+        and model_parallel_is_initialized()
+        and get_tensor_model_parallel_world_size() > 1
+    ):
+        return {}
+    return plans
+
+
 def _is_packed_row_major(tensor: torch.Tensor) -> bool:
     return tensor.dim() == 2 and tensor.stride() == (tensor.shape[1], 1)
 
@@ -1102,9 +1123,7 @@ def _zero_bias(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor
 
 
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
+    plans = _qwen4_exp_gemm_plans()
     plan = plans.get((weight.shape[0], weight.shape[1]))
     config = None if plan is None else plan.get(x.shape[0])
     if (
@@ -1149,9 +1168,7 @@ def enable_qwen4_exp_low_latency_gemm(
     module: nn.Module,
     dtype: torch.dtype,
 ) -> None:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
+    plans = _qwen4_exp_gemm_plans()
     if dtype != torch.bfloat16 or not plans:
         return
     if not shape_dynamic_skinny_gemm.is_available():

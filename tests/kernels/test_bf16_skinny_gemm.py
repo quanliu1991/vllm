@@ -960,6 +960,101 @@ def test_qwen4_exp_gemm_capability_routing(
     )
 
 
+def test_qwen4_exp_sm89_plans_require_tp1(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        qwen4_exp_gemm.current_platform,
+        "get_device_capability",
+        lambda: (8, 9),
+    )
+    monkeypatch.setattr(qwen4_exp_gemm, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(
+        qwen4_exp_gemm, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    assert (
+        qwen4_exp_gemm._qwen4_exp_gemm_plans()
+        is qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS
+    )
+
+    monkeypatch.setattr(
+        qwen4_exp_gemm, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    assert qwen4_exp_gemm._qwen4_exp_gemm_plans() == {}
+
+    monkeypatch.setattr(qwen4_exp_gemm, "model_parallel_is_initialized", lambda: False)
+    assert (
+        qwen4_exp_gemm._qwen4_exp_gemm_plans()
+        is qwen4_exp_gemm.QWEN4_EXP_SM89_GEMM_PLANS
+    )
+
+
+@pytest.mark.parametrize(
+    "n,k",
+    [(2048, 2048), (256, 2048), (8192, 256), (256, 8192)],
+)
+def test_qwen4_exp_sm89_tp2_falls_back_to_linear(
+    monkeypatch: pytest.MonkeyPatch,
+    n: int,
+    k: int,
+) -> None:
+    monkeypatch.setattr(
+        qwen4_exp_gemm.current_platform,
+        "get_device_capability",
+        lambda: (8, 9),
+    )
+    monkeypatch.setattr(qwen4_exp_gemm, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(
+        qwen4_exp_gemm, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.setattr(
+        qwen4_exp_gemm.shape_dynamic_skinny_gemm,
+        "is_available",
+        lambda: True,
+    )
+
+    def fail_skinny(*args: object, **kwargs: object) -> torch.Tensor:
+        raise AssertionError("SM89 TP=2 must not dispatch CuteSkinnyGemm")
+
+    monkeypatch.setattr(qwen4_exp_gemm, "shape_dynamic_skinny_gemm", fail_skinny)
+
+    x = torch.randn(1, k, dtype=torch.bfloat16)
+    weight = torch.randn(n, k, dtype=torch.bfloat16)
+    output = qwen4_exp_gemm._qwen4_exp_low_latency_gemm(x, weight)
+    torch.testing.assert_close(output, torch.nn.functional.linear(x, weight))
+
+
+def test_qwen4_exp_sm89_tp2_does_not_install_low_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeLinear(nn.Module):
+        def __init__(self, n: int, k: int) -> None:
+            super().__init__()
+            self.quant_method = qwen4_exp_gemm.UnquantizedLinearMethod()
+            self.weight = torch.empty(n, k)
+
+    root = nn.Module()
+    root.out_proj = FakeLinear(2048, 2048)
+    root.gate = FakeLinear(256, 2048)
+
+    monkeypatch.setattr(qwen4_exp_gemm, "LinearBase", FakeLinear)
+    monkeypatch.setattr(
+        qwen4_exp_gemm.current_platform,
+        "get_device_capability",
+        lambda: (8, 9),
+    )
+    monkeypatch.setattr(qwen4_exp_gemm, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(
+        qwen4_exp_gemm, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.setattr(
+        qwen4_exp_gemm.shape_dynamic_skinny_gemm, "is_available", lambda: True
+    )
+
+    qwen4_exp_gemm.enable_qwen4_exp_low_latency_gemm(root, torch.bfloat16)
+
+    assert type(root.out_proj.quant_method) is qwen4_exp_gemm.UnquantizedLinearMethod
+    assert type(root.gate.quant_method) is qwen4_exp_gemm.UnquantizedLinearMethod
+
+
 def test_installation_is_shape_specific_and_unquantized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
